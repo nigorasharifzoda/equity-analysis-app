@@ -1,0 +1,14 @@
+# The virtual environment (big, and everyone creates their own)
+venv/
+.venv/
+
+# Temporary files that Python creates
+__pycache__/
+*.pyc
+
+# Passwords and secret keys - never upload these
+.env
+.streamlit/secrets.toml
+
+# Files that macOS creates
+.DS_Store
