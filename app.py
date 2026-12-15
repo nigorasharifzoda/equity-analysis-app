@@ -1,6 +1,7 @@
-# A small finance app with two sections:
+# A small finance app with three sections:
 #   1. Type one stock ticker and see the price and key ratios.
 #   2. Type 3 to 6 tickers and compare their ratios side by side.
+#   3. Type one ticker and estimate what a share is worth (DCF valuation).
 # To start it, type this in the terminal:  streamlit run app.py
 
 # ---------- 1. IMPORTS ----------
@@ -31,10 +32,38 @@ def load_data(ticker):
         "price": info.get("currentPrice") or info.get("regularMarketPrice"),
         "currency": info.get("currency") or "",
         "statement_currency": info.get("financialCurrency") or "",
+        # Some companies have several types of shares (Google has three).
+        # "impliedSharesOutstanding" counts all of them, so we try it first.
+        "shares": info.get("impliedSharesOutstanding") or info.get("sharesOutstanding"),
+        "sector": info.get("sector") or "",
         "prices": prices,
         "income": stock.income_stmt,      # annual income statement
         "balance": stock.balance_sheet,   # annual balance sheet
     }
+
+
+@st.cache_data(ttl=3600, show_spinner="Downloading cash flows...")
+def load_cash_flow(ticker):
+    """Download the annual cash flow statement (only section 3 needs it)."""
+    return yf.Ticker(ticker).cashflow
+
+
+@st.cache_data(ttl=3600, show_spinner="Downloading exchange rate...")
+def load_exchange_rate(from_currency, to_currency):
+    """How much is 1 unit of from_currency worth in to_currency?"""
+    # Some shares are priced in "cents", for example British pence (GBp).
+    # 100 pence = 1 pound, so we look up the pound and multiply by 100.
+    cents = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+    multiply = 100 if to_currency in cents else 1
+    to_currency = cents.get(to_currency, to_currency)
+    if from_currency == to_currency:
+        return multiply
+
+    rate = yf.Ticker(f"{from_currency}{to_currency}=X").info.get("regularMarketPrice")
+    if not rate:
+        # An error is not remembered by the cache, so the user can try again.
+        raise ValueError("No exchange rate found")
+    return rate * multiply
 
 
 # ---------- 3. SMALL HELPER FUNCTIONS ----------
@@ -908,7 +937,429 @@ def show_peer_comparison():
                 show_peer_chart(name, peers)
 
 
-# ---------- 8. THE PAGE ITSELF ----------
+# ---------- 8. SECTION 3: DCF VALUATION ----------
+# DCF = discounted cash flow. The idea: a company is worth all the cash it will
+# earn in the future. Cash in the future is worth less than cash today, so we
+# make future amounts smaller ("discount" them).
+
+
+def get_cash_flow_history(cash_flow):
+    """Build a table with the free cash flow of the last 4 years."""
+    if "Operating Cash Flow" not in cash_flow.index:
+        return pd.DataFrame()
+    dates = sorted(cash_flow.loc["Operating Cash Flow"].dropna().index)[-4:]
+
+    rows = []
+    for date in dates:
+        operating = get_value(cash_flow, "Operating Cash Flow", date)
+        spending = get_value(cash_flow, "Capital Expenditure", date)
+        # Yahoo shows spending as a negative number. abs() removes the minus,
+        # so that we can subtract it, as in the formula.
+        spending = None if spending is None else abs(spending)
+        rows.append({
+            "date": date,
+            "operating": operating,
+            "spending": spending,
+            "fcf": None if spending is None else operating - spending,
+        })
+    return pd.DataFrame(rows, dtype=object)
+
+
+def calculate_dcf(fcf, years, growth, wacc, terminal_growth, debt, cash, shares):
+    """Do the whole DCF calculation and return every step.
+
+    growth, wacc and terminal_growth are numbers like 0.09 (= 9%).
+    The result is in the currency of the statements.
+    """
+    # The Gordon growth formula only works if WACC is higher than growth.
+    if terminal_growth >= wacc:
+        return None
+
+    forecast = []
+    for year in range(1, years + 1):
+        cash_flow = fcf * (1 + growth) ** year
+        factor = 1 / (1 + wacc) ** year
+        forecast.append({
+            "year": year,
+            "fcf": cash_flow,
+            "factor": factor,
+            "present_value": cash_flow * factor,
+        })
+
+    last = forecast[-1]
+    sum_present_values = sum(row["present_value"] for row in forecast)
+    terminal_value = last["fcf"] * (1 + terminal_growth) / (wacc - terminal_growth)
+    terminal_present_value = terminal_value * last["factor"]
+    enterprise_value = sum_present_values + terminal_present_value
+    equity_value = enterprise_value - debt + cash
+
+    return {
+        "forecast": forecast,
+        "sum_present_values": sum_present_values,
+        "terminal_value": terminal_value,
+        "terminal_present_value": terminal_present_value,
+        "enterprise_value": enterprise_value,
+        "equity_value": equity_value,
+        "value_per_share": equity_value / shares,
+    }
+
+
+def millions(value):
+    """Turn 1234567890 into the text '1,235'."""
+    return "Missing" if value is None else f"{value / 1_000_000:,.0f}"
+
+
+def show_cash_flow_history(history, currency):
+    """Step 1: show the free cash flow of the last years."""
+    st.subheader("Step 1: Free cash flow in the past")
+    st.write(
+        "Free cash flow (FCF) is the cash left after the company has paid for its "
+        "daily business and its investments, such as buildings and machines."
+    )
+    st.markdown("**Formula:** Free cash flow = Operating cash flow − Capital expenditure")
+    st.table(
+        pd.DataFrame(
+            {
+                "Operating cash flow": [millions(v) for v in history["operating"]],
+                "Capital expenditure": [millions(v) for v in history["spending"]],
+                "Free cash flow": [millions(v) for v in history["fcf"]],
+            },
+            index=[f"{date:%d %b %Y}" for date in history["date"]],
+        )
+    )
+    st.caption(f"In millions of {currency}, for the financial year ending on each date.")
+    if len(history) < 4:
+        st.info(f"Yahoo Finance only has {len(history)} year(s) of data for this company.")
+
+    # Show the past growth, so the user can choose a sensible growth rate.
+    first, last = history["fcf"].iloc[0], history["fcf"].iloc[-1]
+    if len(history) > 1 and first is not None and last is not None and min(first, last) > 0:
+        average = (last / first) ** (1 / (len(history) - 1)) - 1
+        st.caption(
+            f"From the first to the last year shown, free cash flow changed by "
+            f"{as_percent(average)} per year on average."
+        )
+
+
+def choose_assumptions():
+    """Step 2: the four sliders."""
+    st.subheader("Step 2: Your assumptions")
+    st.write(
+        "Nobody knows the future, so you decide. The starting values are only "
+        "examples and are not chosen for this company."
+    )
+    left, right = st.columns(2)
+    with left:
+        years = st.slider(
+            "Years to forecast", 5, 10, 5,
+            help="For how many years we predict each cash flow.",
+        )
+        growth = st.slider(
+            "FCF growth per year", -10.0, 30.0, 5.0, 0.5, format="%.1f%%",
+            help="How fast free cash flow grows in the forecast years.",
+        )
+    with right:
+        wacc = st.slider(
+            "WACC (discount rate)", 4.0, 20.0, 9.0, 0.5, format="%.1f%%",
+            help="The return that investors and lenders expect. More risk means a higher WACC.",
+        )
+        terminal = st.slider(
+            "Terminal growth rate", 0.0, 6.0, 2.5, 0.25, format="%.2f%%",
+            help="Growth per year after the forecast, forever. Usually 2% to 3%, "
+                 "because no company can outgrow the economy forever.",
+        )
+    # The sliders give 9.0 for 9%, but we calculate with 0.09.
+    return years, growth / 100, wacc / 100, terminal / 100
+
+
+def show_dcf_steps(result, inputs, history_fcf, currency, price_currency, rate):
+    """Steps 4 to 8: show each formula with the real numbers."""
+    years, growth, wacc, terminal = inputs["years"], inputs["growth"], inputs["wacc"], inputs["terminal"]
+    last = result["forecast"][-1]
+
+    st.subheader("Step 4: Forecast and discount the cash flows")
+    st.write(
+        "We let the latest free cash flow grow each year. Then we calculate what "
+        "each amount is worth today. This is called the present value."
+    )
+    st.markdown(
+        "**Formulas:**\n"
+        "- FCF in year n = Latest FCF × (1 + growth)ⁿ\n"
+        "- Discount factor = 1 ÷ (1 + WACC)ⁿ\n"
+        "- Present value = FCF in year n × Discount factor"
+    )
+    st.table(
+        pd.DataFrame(
+            {
+                "Forecast FCF": [millions(row["fcf"]) for row in result["forecast"]],
+                "Discount factor": [f"{row['factor']:.4f}" for row in result["forecast"]],
+                "Present value": [millions(row["present_value"]) for row in result["forecast"]],
+            },
+            index=[f"Year {row['year']}" for row in result["forecast"]],
+        )
+    )
+    st.caption(
+        f"In millions of {currency}. Latest FCF: {millions(history_fcf)}, "
+        f"growth: {as_percent(growth)}, WACC: {as_percent(wacc)}. Year 1 is the "
+        "first year after the latest statement, and we treat that statement as today."
+    )
+    st.write(f"Sum of the present values: **{millions(result['sum_present_values'])}**")
+
+    st.subheader("Step 5: Terminal value")
+    st.write(
+        f"The company doesn't stop after year {years}. The terminal value is the value "
+        "of all cash flows after that, if they grow slowly forever."
+    )
+    st.markdown(
+        "**Formulas (Gordon growth):**\n"
+        "- Terminal value = Last forecast FCF × (1 + terminal growth) ÷ (WACC − terminal growth)\n"
+        "- Present value = Terminal value × Discount factor of the last year"
+    )
+    st.write(
+        f"Terminal value: {millions(last['fcf'])} × (1 + {terminal:.2%}) ÷ "
+        f"({wacc:.2%} − {terminal:.2%}) = **{millions(result['terminal_value'])}**"
+    )
+    st.write(
+        f"Present value: {millions(result['terminal_value'])} × {last['factor']:.4f} "
+        f"= **{millions(result['terminal_present_value'])}**"
+    )
+
+    st.subheader("Step 6: Value of the whole company")
+    st.write("This is called enterprise value. It belongs to lenders and shareholders together.")
+    st.markdown("**Formula:** Enterprise value = Sum of present values + Present value of terminal value")
+    st.write(
+        f"{millions(result['sum_present_values'])} + {millions(result['terminal_present_value'])} "
+        f"= **{millions(result['enterprise_value'])}**"
+    )
+    share = result["terminal_present_value"] / result["enterprise_value"]
+    st.caption(
+        f"{share * 100:.0f}% of this comes from the terminal value, so the result "
+        "depends a lot on WACC and terminal growth."
+    )
+
+    st.subheader("Step 7: Value for the shareholders")
+    st.write("Lenders are paid first, so we subtract debt. The company's cash belongs to the shareholders, so we add it.")
+    st.markdown("**Formula:** Equity value = Enterprise value − Total debt + Cash")
+    st.write(
+        f"{millions(result['enterprise_value'])} − {millions(inputs['debt'])} + "
+        f"{millions(inputs['cash'])} = **{millions(result['equity_value'])}**"
+    )
+    st.caption(
+        f"In millions of {currency}. Cash includes short-term investments if Yahoo reports them."
+    )
+
+    st.subheader("Step 8: Value per share")
+    st.markdown("**Formula:** Intrinsic value per share = Equity value ÷ Shares outstanding")
+    st.write(
+        f"{millions(result['equity_value'])} million ÷ {millions(inputs['shares'])} million shares "
+        f"= **{result['value_per_share']:,.2f} {currency}**"
+    )
+    if currency != price_currency:
+        st.write(
+            f"The share is traded in {price_currency}, so we convert: "
+            f"{result['value_per_share']:,.2f} {currency} × {rate:,.4f} = "
+            f"**{result['value_per_share'] * rate:,.2f} {price_currency}**"
+        )
+
+
+def show_sensitivity(inputs, fcf, rate, price_currency):
+    """Step 9: value per share for other WACC and terminal growth rates."""
+    st.subheader("Step 9: What if the assumptions are wrong?")
+    st.write(
+        "Small changes can move the result a lot. The table shows the value per "
+        "share for other combinations."
+    )
+
+    # The user's own numbers are in the middle. round() removes tiny
+    # calculation errors such as 0.07000000000000001.
+    waccs = [round(inputs["wacc"] + step, 4) for step in (-0.02, -0.01, 0, 0.01, 0.02)]
+    growths = [round(inputs["terminal"] + step, 4) for step in (-0.01, -0.005, 0, 0.005, 0.01)]
+
+    rows = []
+    for wacc in waccs:
+        row = []
+        for terminal in growths:
+            result = calculate_dcf(
+                fcf, inputs["years"], inputs["growth"], wacc, terminal,
+                inputs["debt"], inputs["cash"], inputs["shares"],
+            )
+            if result is None:
+                row.append("n/a")
+            elif result["value_per_share"] <= 0:
+                row.append("below 0")
+            else:
+                row.append(f"{result['value_per_share'] * rate:,.2f}")
+        rows.append(row)
+
+    table = pd.DataFrame(
+        rows,
+        index=[f"WACC {wacc:.1%}" for wacc in waccs],
+        columns=[f"Growth {terminal:.2%}" for terminal in growths],
+    )
+
+    # Give the middle cell a blue background.
+    styles = pd.DataFrame("", index=table.index, columns=table.columns)
+    styles.iloc[2, 2] = "background-color: rgba(42, 120, 214, 0.35); font-weight: bold"
+    st.table(table.style.apply(lambda _: styles, axis=None))
+    st.caption(
+        f"In {price_currency} per share. Rows: WACC. Columns: terminal growth. The blue "
+        "cell in the middle is your choice. n/a = terminal growth is not lower than WACC."
+    )
+
+
+def show_dcf():
+    """Section 3: the text box, the sliders and the whole calculation."""
+    st.header("DCF Valuation")
+    st.write(
+        "A discounted cash flow (DCF) model estimates what a share is worth, based "
+        "on the cash the company may earn in the future."
+    )
+    st.caption("This is a simplified model for learning, not investment advice.")
+
+    ticker = st.text_input(
+        "Ticker to value", placeholder="For example MSFT or SAP.DE"
+    ).strip().upper()
+    if not ticker:
+        st.info("Type a ticker above and press Enter.")
+        return
+
+    # --- Load the data and check that nothing important is missing ---
+    try:
+        data = load_data(ticker)
+        history = get_cash_flow_history(load_cash_flow(ticker))
+    except Exception:
+        st.error(
+            "Sorry, the data could not be downloaded. Check the ticker and your "
+            "internet connection, then try again in a few minutes."
+        )
+        return
+    if data["name"] is None and data["prices"].empty:
+        st.warning(f"No data found for '{ticker}'. Check the spelling.")
+        return
+    if history.empty:
+        st.warning(
+            f"There is no cash flow statement for {ticker}, so a DCF is not possible. "
+            "This is normal for funds (ETFs), indexes and currencies."
+        )
+        return
+
+    currency = data["statement_currency"] or data["currency"]
+    price_currency = data["currency"] or currency
+    st.markdown(f"**{data['name'] or ticker}**")
+    show_cash_flow_history(history, currency)
+
+    # The forecast starts from the latest year, so that number must be positive.
+    fcf = history["fcf"].iloc[-1]
+    if fcf is None:
+        st.warning(
+            "The latest free cash flow is missing, because Yahoo Finance has no capital "
+            "expenditure for this company. Without it, a DCF is not possible. This is "
+            "common for banks, where free cash flow is not a useful number anyway."
+        )
+        return
+    if fcf <= 0:
+        st.warning(
+            "The latest free cash flow is not positive: the company spent at least as much "
+            "cash as it earned. This simple model can't value it, because growing a "
+            "negative number only makes it more negative."
+        )
+        return
+    if any(value is not None and value <= 0 for value in history["fcf"]):
+        st.warning(
+            "Free cash flow was negative in at least one earlier year. The forecast "
+            "starts from the latest year only, so be careful with the result."
+        )
+    if data["sector"] == "Financial Services":
+        st.warning(
+            "This is a financial company. For banks and insurers, free cash flow and "
+            "debt mean something different, so a DCF like this one is often misleading."
+        )
+    if not data["shares"]:
+        st.warning("The number of shares is missing, so the value per share can't be calculated.")
+        return
+
+    # Read debt and cash from the balance sheet of the same year.
+    date = history["date"].iloc[-1]
+    debt = get_value(data["balance"], "Total Debt", date)
+    cash = get_value(data["balance"], "Cash Cash Equivalents And Short Term Investments", date)
+    if cash is None:
+        cash = get_value(data["balance"], "Cash And Cash Equivalents", date)
+    for label, value in (("Total debt", debt), ("Cash", cash)):
+        if value is None:
+            st.warning(f"{label} is missing in Yahoo Finance. We use 0, so the result may be wrong.")
+
+    # --- The user's assumptions ---
+    years, growth, wacc, terminal = choose_assumptions()
+    if terminal >= wacc:
+        st.error(
+            f"Terminal growth ({terminal:.2%}) must be lower than WACC ({wacc:.2%}). "
+            "Otherwise the formula would give an endless or negative value. Please "
+            "lower the terminal growth rate or raise WACC."
+        )
+        return
+
+    # We divide by (WACC - terminal growth). If that number is tiny, the result
+    # becomes huge. round() removes tiny calculation errors.
+    if round(wacc - terminal, 4) < 0.02:
+        st.warning(
+            "WACC and terminal growth are less than 2 percentage points apart. The "
+            "terminal value becomes extremely large, so the result is not realistic."
+        )
+
+    # The statements and the share price can be in different currencies.
+    rate = 1
+    if currency != price_currency:
+        try:
+            rate = load_exchange_rate(currency, price_currency)
+        except Exception:
+            st.error(
+                f"The statements are in {currency} and the share price is in "
+                f"{price_currency}, but the exchange rate could not be downloaded. "
+                "Please try again in a few minutes."
+            )
+            return
+
+    inputs = {
+        "years": years, "growth": growth, "wacc": wacc, "terminal": terminal,
+        "debt": debt or 0, "cash": cash or 0, "shares": data["shares"],
+    }
+    result = calculate_dcf(
+        fcf, years, growth, wacc, terminal,
+        inputs["debt"], inputs["cash"], inputs["shares"],
+    )
+
+    # --- The result comes first, so you see it change when you move a slider ---
+    st.subheader("Step 3: The result")
+    value = result["value_per_share"] * rate
+    price = data["price"]
+    if value <= 0:
+        st.warning(
+            "With these assumptions, the debt is bigger than the value of the company, "
+            "so there is no positive value per share. The steps below show why."
+        )
+    else:
+        columns = st.columns(3)
+        columns[0].metric("Intrinsic value per share", f"{value:,.2f} {price_currency}")
+        if price:
+            difference = value / price - 1
+            columns[1].metric("Current share price", f"{price:,.2f} {price_currency}")
+            columns[2].metric(
+                "Upside" if difference >= 0 else "Downside", f"{difference * 100:+.1f}%"
+            )
+            st.markdown("**Formula:** Upside or downside = Intrinsic value per share ÷ Current price − 1")
+            st.write(
+                f"With your assumptions, the share is worth {abs(difference) * 100:.1f}% "
+                f"{'more' if difference >= 0 else 'less'} than it costs today. "
+                "Steps 4 to 8 show how we got there."
+            )
+        else:
+            st.info("The current share price is not available, so we can't compare.")
+
+    show_dcf_steps(result, inputs, fcf, currency, price_currency, rate)
+    show_sensitivity(inputs, fcf, rate, price_currency)
+
+
+# ---------- 9. THE PAGE ITSELF ----------
 # Streamlit runs this file from top to bottom every time the user does something.
 st.set_page_config(page_title="Stock analysis", page_icon="📈")
 st.title("📈 Stock analysis")
@@ -916,3 +1367,5 @@ st.title("📈 Stock analysis")
 show_single_company()
 st.divider()
 show_peer_comparison()
+st.divider()
+show_dcf()
