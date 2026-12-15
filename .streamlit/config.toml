@@ -1,0 +1,7 @@
+# The colors of the app. The blue is the same as in the charts.
+# Light and dark are both set, so the app follows the settings of the computer.
+[theme.light]
+primaryColor = "#2a78d6"
+
+[theme.dark]
+primaryColor = "#2a78d6"

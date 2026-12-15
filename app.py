@@ -1,583 +1,36 @@
-# A small finance app with three sections:
+# A small finance app with three sections. Each section has its own tab:
 #   1. Type one stock ticker and see the price and key ratios.
 #   2. Type 3 to 6 tickers and compare their ratios side by side.
 #   3. Type one ticker and estimate what a share is worth (DCF valuation).
 # To start it, type this in the terminal:  streamlit run app.py
+#
+# This file builds the page. The rest of the code is in four other files:
+#   yahoo.py         downloads the data
+#   calculations.py  calculates the ratios and the DCF
+#   summaries.py     writes the Analyst Summaries
+#   excel_export.py  builds the Excel files for the download buttons
 
 # ---------- 1. IMPORTS ----------
 # These lines load the packages we need.
-import pandas as pd              # works with tables of data
-import plotly.express as px      # draws charts
+import logging                     # writes error details in the terminal
+
+import pandas as pd                # works with tables of data
+import plotly.express as px        # draws charts
 import plotly.graph_objects as go  # draws charts with more control
-import streamlit as st           # builds the web page
-import yfinance as yf            # downloads data from Yahoo Finance
-
-
-# ---------- 2. DOWNLOAD THE DATA ----------
-# @st.cache_data makes Streamlit remember the result of this function.
-# ttl=3600 means: keep it for 3600 seconds (1 hour), then download again.
-# If the download fails with an error, the error is NOT remembered,
-# so the user can simply try again.
-@st.cache_data(ttl=3600, show_spinner="Downloading data...")
-def load_data(ticker):
-    stock = yf.Ticker(ticker)
-    info = stock.info or {}
-
-    # auto_adjust=False gives the real closing prices.
-    # (Otherwise old prices are lowered to account for dividends.)
-    prices = stock.history(period="5y", auto_adjust=False)
-
-    return {
-        "name": info.get("longName") or info.get("shortName"),
-        "price": info.get("currentPrice") or info.get("regularMarketPrice"),
-        "currency": info.get("currency") or "",
-        "statement_currency": info.get("financialCurrency") or "",
-        # Some companies have several types of shares (Google has three).
-        # "impliedSharesOutstanding" counts all of them, so we try it first.
-        "shares": info.get("impliedSharesOutstanding") or info.get("sharesOutstanding"),
-        "sector": info.get("sector") or "",
-        "prices": prices,
-        "income": stock.income_stmt,      # annual income statement
-        "balance": stock.balance_sheet,   # annual balance sheet
-    }
-
-
-@st.cache_data(ttl=3600, show_spinner="Downloading cash flows...")
-def load_cash_flow(ticker):
-    """Download the annual cash flow statement (only section 3 needs it)."""
-    return yf.Ticker(ticker).cashflow
-
-
-@st.cache_data(ttl=3600, show_spinner="Downloading exchange rate...")
-def load_exchange_rate(from_currency, to_currency):
-    """How much is 1 unit of from_currency worth in to_currency?"""
-    # Some shares are priced in "cents", for example British pence (GBp).
-    # 100 pence = 1 pound, so we look up the pound and multiply by 100.
-    cents = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
-    multiply = 100 if to_currency in cents else 1
-    to_currency = cents.get(to_currency, to_currency)
-    if from_currency == to_currency:
-        return multiply
-
-    rate = yf.Ticker(f"{from_currency}{to_currency}=X").info.get("regularMarketPrice")
-    if not rate:
-        # An error is not remembered by the cache, so the user can try again.
-        raise ValueError("No exchange rate found")
-    return rate * multiply
-
-
-# ---------- 3. SMALL HELPER FUNCTIONS ----------
-def get_value(table, row, date):
-    """Read one number from a statement. Return None if it is missing."""
-    if date is None or row not in table.index or date not in table.columns:
-        return None
-    value = table.loc[row, date]
-    return None if pd.isna(value) else float(value)
-
-
-def divide(top, bottom):
-    """Divide two numbers. Return None if that is not possible.
-
-    We also return None when the bottom number is zero or negative.
-    For example, ROE makes no sense if a company has negative equity.
-    """
-    if top is None or bottom is None or bottom <= 0:
-        return None
-    return top / bottom
-
-
-def as_percent(value):
-    """Turn 0.253 into the text '25.3%'."""
-    return "Not available" if value is None else f"{value * 100:.1f}%"
-
-
-def as_number(value):
-    """Turn 1.2345 into the text '1.23'."""
-    return "Not available" if value is None else f"{value:.2f}"
-
-
-def find_years(income):
-    """Find the newest year that has data, and the year before it."""
-    # Yahoo sometimes adds an almost empty year, so we only keep
-    # the years where net income is filled in.
-    if "Net Income" not in income.index:
-        return None, None
-    dates = sorted(income.loc["Net Income"].dropna().index, reverse=True)
-    if not dates:
-        return None, None
-
-    latest = dates[0]
-    previous = None
-    # Check that the second date really is about one year earlier.
-    if len(dates) > 1 and 350 <= (latest - dates[1]).days <= 380:
-        previous = dates[1]
-    return latest, previous
-
-
-# ---------- 4. COLLECT THE NUMBERS AND CALCULATE THE RATIOS ----------
-def get_revenue(income, latest, previous):
-    """Find revenue for both years, and say where it came from.
-
-    Yahoo does not always fill in "Total Revenue", so we try three ways.
-    We always use the same way for both years, so the growth is a fair
-    comparison.
-    """
-    # Way 1: the "Total Revenue" row.
-    if get_value(income, "Total Revenue", latest) is not None:
-        return (
-            get_value(income, "Total Revenue", latest),
-            get_value(income, "Total Revenue", previous),
-            "Total Revenue",
-        )
-
-    # Way 2: gross profit + cost of revenue. This adds up to total revenue.
-    sums = []
-    for date in (latest, previous):
-        profit = get_value(income, "Gross Profit", date)
-        cost = get_value(income, "Cost Of Revenue", date)
-        missing = profit is None or cost is None
-        sums.append(None if missing else profit + cost)
-    if sums[0] is not None:
-        return sums[0], sums[1], "Gross Profit + Cost Of Revenue"
-
-    # Way 3: "Operating Revenue". For some companies it is a bit lower than
-    # total revenue, so we only use it when nothing else works (e.g. banks).
-    return (
-        get_value(income, "Operating Revenue", latest),
-        get_value(income, "Operating Revenue", previous),
-        "Operating Revenue",
-    )
-
-
-def get_figures(income, balance, latest, previous):
-    """Pick the numbers we need out of the two statements."""
-    revenue, previous_revenue, revenue_source = get_revenue(
-        income, latest, previous
-    )
-
-    figures = {
-        "Revenue": revenue,
-        "Revenue (previous year)": previous_revenue,
-        "Gross profit": get_value(income, "Gross Profit", latest),
-        "Net income": get_value(income, "Net Income", latest),
-        "Total assets": get_value(balance, "Total Assets", latest),
-        "Shareholders' equity": get_value(balance, "Stockholders Equity", latest),
-        "Total debt": get_value(balance, "Total Debt", latest),
-        "Current assets": get_value(balance, "Current Assets", latest),
-        "Current liabilities": get_value(balance, "Current Liabilities", latest),
-    }
-    return figures, revenue_source
-
-
-# The seven ratios. For each one we write down:
-#   formula      - the text shown to the user
-#   format       - the function that turns the number into text
-#   lower_better - True if a LOWER number is better (only debt-to-equity)
-RATIOS = {
-    "Revenue growth": {
-        "formula": "(Revenue this year − Revenue last year) ÷ Revenue last year",
-        "format": as_percent,
-        "lower_better": False,
-    },
-    "Gross margin": {
-        "formula": "Gross profit ÷ Revenue",
-        "format": as_percent,
-        "lower_better": False,
-    },
-    "Net profit margin": {
-        "formula": "Net income ÷ Revenue",
-        "format": as_percent,
-        "lower_better": False,
-    },
-    "ROE (return on equity)": {
-        "formula": "Net income ÷ Shareholders' equity",
-        "format": as_percent,
-        "lower_better": False,
-    },
-    "ROA (return on assets)": {
-        "formula": "Net income ÷ Total assets",
-        "format": as_percent,
-        "lower_better": False,
-    },
-    "Debt-to-equity": {
-        "formula": "Total debt ÷ Shareholders' equity",
-        "format": as_number,
-        "lower_better": True,
-    },
-    "Current ratio": {
-        "formula": "Current assets ÷ Current liabilities",
-        "format": as_number,
-        "lower_better": False,
-    },
-}
-
-
-def calculate_ratios(f):
-    """Calculate the seven ratios. Both sections of the app use this.
-
-    The results are plain numbers (0.253, not "25.3%"), so that we can
-    compare companies. A ratio that can't be calculated is None.
-    """
-    # Growth = (new - old) / old, so we first need the difference.
-    change = None
-    if f["Revenue"] is not None and f["Revenue (previous year)"] is not None:
-        change = f["Revenue"] - f["Revenue (previous year)"]
-
-    equity = f["Shareholders' equity"]
-
-    return {
-        "Revenue growth": divide(change, f["Revenue (previous year)"]),
-        "Gross margin": divide(f["Gross profit"], f["Revenue"]),
-        "Net profit margin": divide(f["Net income"], f["Revenue"]),
-        "ROE (return on equity)": divide(f["Net income"], equity),
-        "ROA (return on assets)": divide(f["Net income"], f["Total assets"]),
-        "Debt-to-equity": divide(f["Total debt"], equity),
-        "Current ratio": divide(f["Current assets"], f["Current liabilities"]),
-    }
-
-
-def make_ratio_table(values):
-    """Build the table for one company: ratio, result and formula."""
-    rows = [
-        (name, ratio["format"](values[name]), ratio["formula"])
-        for name, ratio in RATIOS.items()
-    ]
-    return pd.DataFrame(rows, columns=["Ratio", "Result", "Formula"])
-
-
-# ---------- 5. ANALYST SUMMARY (SIMPLE RULES, NO AI) ----------
-# The summaries are written by "if" rules that compare a ratio with a threshold.
-# The thresholds are common rules of thumb, not laws. What is normal depends on
-# the industry: supermarkets have low margins and software companies high ones.
-# You can change the numbers here, and both summaries will use the new ones.
-
-# Revenue growth: above 10% = strong, 3% to 10% = moderate, 0% to 3% = slow.
-# Below 0% means that revenue fell.
-GROWTH_STRONG = 0.10
-GROWTH_MODERATE = 0.03
-# A change smaller than 0.5% (up or down) is called "almost unchanged".
-GROWTH_FLAT = 0.005
-
-# Gross margin: above 50% = high, 25% to 50% = medium, below 25% = low.
-GROSS_MARGIN_HIGH = 0.50
-GROSS_MARGIN_MEDIUM = 0.25
-
-# Net profit margin: above 20% = high, 8% to 20% = solid, 0% to 8% = low.
-# Below 0% means that the company made a loss.
-NET_MARGIN_HIGH = 0.20
-NET_MARGIN_SOLID = 0.08
-
-# ROE: above 15% = high, 8% to 15% = moderate, below 8% = low.
-ROE_HIGH = 0.15
-ROE_MODERATE = 0.08
-# ROE ÷ ROA tells us how many times bigger assets are than equity.
-# Above 3, equity is less than a third of assets. Most of the company is then
-# paid for with other people's money, and that makes ROE look much better.
-ROE_TO_ROA_LARGE = 3
-
-# ROA: above 10% = high, 4% to 10% = moderate, below 4% = low.
-ROA_HIGH = 0.10
-ROA_MODERATE = 0.04
-
-# Debt-to-equity: above 1.5 = high, 0.5 to 1.5 = moderate, below 0.5 = low.
-# 1.5 means: 1.50 of debt for every 1.00 that belongs to the shareholders.
-DEBT_HIGH = 1.5
-DEBT_MODERATE = 0.5
-
-# Current ratio: below 1 = tight, because the bills due within a year are bigger
-# than the assets that can become cash within a year. 1 to 1.5 = adequate,
-# 1.5 to 3 = comfortable, above 3 = very high (maybe too much unused cash).
-LIQUIDITY_TIGHT = 1.0
-LIQUIDITY_COMFORTABLE = 1.5
-LIQUIDITY_VERY_HIGH = 3.0
-
-# We need at least this many topics, otherwise a summary would say very little.
-MIN_TOPICS = 3
-
-
-def level(value, high, medium, words):
-    """Choose a word. words = (above high, between the two, below medium)."""
-    if value > high:
-        return words[0]
-    if value >= medium:
-        return words[1]
-    return words[2]
-
-
-def join_words(words):
-    """Turn ['A', 'B', 'C'] into 'A, B and C'."""
-    if len(words) < 2:
-        return "".join(words)
-    return ", ".join(words[:-1]) + " and " + words[-1]
-
-
-def finish_summary(topics):
-    """Keep the topics that have a sentence and name the missing ones.
-
-    topics looks like {"revenue growth": "Revenue grew...", "debt": None}.
-    Returns a list of 4 to 6 sentences, or an empty list if too much is missing.
-    """
-    sentences = [text for text in topics.values() if text]
-    missing = [topic for topic, text in topics.items() if not text]
-    if len(sentences) < MIN_TOPICS:
-        return []
-    if missing:
-        sentences.append(
-            f"There is not enough data to judge {join_words(missing)}."
-        )
-    return sentences
-
-
-def describe_growth(growth):
-    if growth is None:
-        return None
-    if abs(growth) < GROWTH_FLAT:
-        return "Revenue was almost unchanged compared with the year before."
-    if growth < 0:
-        return f"Revenue fell by {as_percent(-growth)} compared with the year before."
-    word = level(growth, GROWTH_STRONG, GROWTH_MODERATE, ("strong", "moderate", "slow"))
-    return f"Revenue grew by {as_percent(growth)} in the latest year, which is {word} growth."
-
-
-def describe_gross_margin(margin):
-    if margin is None:
-        return None
-    if margin < 0:
-        return (
-            f"The gross margin is negative ({as_percent(margin)}), so making the "
-            "products or services cost more than their sales brought in."
-        )
-    word = level(margin, GROSS_MARGIN_HIGH, GROSS_MARGIN_MEDIUM, ("high", "medium", "low"))
-    return (
-        f"The gross margin is {word} at {as_percent(margin)}, which is the share of "
-        "revenue left after the direct costs of what was sold."
-    )
-
-
-def describe_net_margin(margin, currency):
-    if margin is None:
-        return None
-    if margin < 0:
-        return f"The company made a loss, with a net profit margin of {as_percent(margin)}."
-    word = level(margin, NET_MARGIN_HIGH, NET_MARGIN_SOLID, ("high", "solid", "low"))
-    return (
-        f"The net profit margin is {word} at {as_percent(margin)}, so about "
-        f"{margin * 100:.1f} of every 100 {currency or 'units'} of revenue became profit."
-    )
-
-
-def describe_returns(roe, roa):
-    if roe is None and roa is None:
-        return None
-    if roe is None:
-        word = level(roa, ROA_HIGH, ROA_MODERATE, ("high", "moderate", "low"))
-        if roa < 0:
-            word = "negative"
-        return f"Return on assets is {word} at {as_percent(roa)}."
-    if roe < 0:
-        return f"Return on equity is negative at {as_percent(roe)} because of the loss."
-
-    word = level(roe, ROE_HIGH, ROE_MODERATE, ("high", "moderate", "low"))
-    text = f"Return on equity is {word} at {as_percent(roe)}"
-    if roa is None:
-        return text + "."
-    if roa > 0 and roe / roa > ROE_TO_ROA_LARGE:
-        return (
-            f"{text}, but this is lifted by equity that is small compared with "
-            f"total assets, and return on assets is {as_percent(roa)}."
-        )
-    return f"{text}, and return on assets is {as_percent(roa)}."
-
-
-def describe_debt(debt, equity):
-    # Negative equity is an important warning, so it gets its own sentence.
-    if equity is not None and equity < 0:
-        return (
-            "Shareholders' equity is negative, meaning the company owes more than "
-            "its assets are worth in the books, so its debt needs a closer look."
-        )
-    if debt is None:
-        return None
-    word = level(debt, DEBT_HIGH, DEBT_MODERATE, ("high", "moderate", "low"))
-    return f"Debt looks {word} compared with equity, with a debt-to-equity ratio of {as_number(debt)}."
-
-
-def describe_liquidity(current):
-    if current is None:
-        return None
-    text = f"Liquidity looks {{}}, with a current ratio of {as_number(current)}"
-    if current < LIQUIDITY_TIGHT:
-        return text.format("tight") + (
-            ", because the bills due within a year are bigger than the current assets."
-        )
-    if current < LIQUIDITY_COMFORTABLE:
-        return text.format("adequate") + (
-            ", so current assets cover the bills due within a year without a big buffer."
-        )
-    if current <= LIQUIDITY_VERY_HIGH:
-        return text.format("comfortable") + "."
-    return text.format("very comfortable") + (
-        ", although such a high number can also mean that cash is not being used."
-    )
-
-
-def summarize_company(ratios, figures, currency):
-    """Write the summary for one company."""
-    return finish_summary({
-        "revenue growth": describe_growth(ratios["Revenue growth"]),
-        "gross margin": describe_gross_margin(ratios["Gross margin"]),
-        "net profit margin": describe_net_margin(ratios["Net profit margin"], currency),
-        "returns": describe_returns(
-            ratios["ROE (return on equity)"], ratios["ROA (return on assets)"]
-        ),
-        "debt": describe_debt(ratios["Debt-to-equity"], figures["Shareholders' equity"]),
-        "liquidity": describe_liquidity(ratios["Current ratio"]),
-    })
-
-
-def rank_peers(name, peers):
-    """Find the best and worst company for one ratio, ready to use in a text.
-
-    Returns None if fewer than two companies have a number, or all are equal.
-    """
-    values = {t: peer["ratios"][name] for t, peer in peers.items()}
-    best, worst = find_best_and_worst(values, RATIOS[name]["lower_better"])
-    if not best:
-        return None
-    show = RATIOS[name]["format"]
-    return {
-        "values": {t: v for t, v in values.items() if v is not None},
-        "best": join_words(best),
-        "best_value": values[best[0]],
-        "best_text": f"{join_words(best)} ({show(values[best[0]])})",
-        "worst_text": f"{join_words(worst)} ({show(values[worst[0]])})",
-    }
-
-
-def compare_growth(peers):
-    rank = rank_peers("Revenue growth", peers)
-    if not rank:
-        return None
-    if rank["best_value"] < 0:
-        return (
-            f"Revenue fell at every company with data, the least at "
-            f"{rank['best_text']} and the most at {rank['worst_text']}."
-        )
-    word = level(
-        rank["best_value"], GROWTH_STRONG, GROWTH_MODERATE, ("strong", "moderate", "slow")
-    )
-    return (
-        f"{rank['best_text']} had the fastest revenue growth, which is {word}, "
-        f"while {rank['worst_text']} was at the bottom."
-    )
-
-
-def compare_net_margin(peers):
-    rank = rank_peers("Net profit margin", peers)
-    if not rank:
-        return None
-    if rank["best_value"] < 0:
-        return (
-            f"Every company with data made a loss, and {rank['best_text']} had "
-            "the smallest loss compared with its revenue."
-        )
-    word = level(
-        rank["best_value"], NET_MARGIN_HIGH, NET_MARGIN_SOLID, ("high", "solid", "low")
-    )
-    text = (
-        f"Measured by net profit margin, {rank['best_text']} was the most "
-        f"profitable, which is a {word} margin, and {rank['worst_text']} the least"
-    )
-    losses = [t for t, v in rank["values"].items() if v < 0]
-    if losses:
-        text += f", with a loss at {join_words(losses)}"
-    return text + "."
-
-
-def compare_returns(peers):
-    # We start with ROA, because a small equity can't make it look better.
-    roa = rank_peers("ROA (return on assets)", peers)
-    if not roa:
-        return None
-    text = f"{roa['best_text']} earned the highest return on its assets"
-    roe = rank_peers("ROE (return on equity)", peers)
-    if not roe:
-        return text + "."
-    if roe["best"] == roa["best"]:
-        return text + f" and also had the highest return on equity, {as_percent(roe['best_value'])}."
-    return text + f", but {roe['best_text']} had the highest return on equity."
-
-
-def compare_debt(peers):
-    # Companies with negative equity have no debt-to-equity ratio,
-    # so we name them separately. Otherwise they would look harmless.
-    negative = [
-        t for t, peer in peers.items()
-        if (peer["figures"]["Shareholders' equity"] or 0) < 0
-    ]
-    rank = rank_peers("Debt-to-equity", peers)
-    if not rank:
-        if negative:
-            return f"Debt can't be ranked, but equity is negative at {join_words(negative)}, which is a warning sign."
-        return None
-    text = (
-        f"{rank['worst_text']} had the most debt compared with equity and "
-        f"{rank['best_text']} the least"
-    )
-    high = [t for t, v in rank["values"].items() if v > DEBT_HIGH]
-    if high:
-        text += f", with a high level (above {DEBT_HIGH}) at {join_words(high)}"
-    else:
-        text += f", and no ratio was high (above {DEBT_HIGH})"
-    if negative:
-        text += f", but {join_words(negative)} could not be ranked because of negative equity"
-    return text + "."
-
-
-def compare_liquidity(peers):
-    rank = rank_peers("Current ratio", peers)
-    if not rank:
-        return None
-    text = f"{rank['best_text']} had the highest current ratio"
-    tight = [t for t, v in rank["values"].items() if v < LIQUIDITY_TIGHT]
-    if tight:
-        return text + f", while liquidity looked tight (below 1) at {join_words(tight)}."
-    return text + ", and no company with data was below 1, where liquidity starts to look tight."
-
-
-def compare_overall(peers):
-    """Count how often each company is the best."""
-    wins = dict.fromkeys(peers, 0)
-    for name, ratio in RATIOS.items():
-        values = {t: peer["ratios"][name] for t, peer in peers.items()}
-        best, _ = find_best_and_worst(values, ratio["lower_better"])
-        for ticker in best:
-            wins[ticker] += 1
-    most = max(wins.values())
-    if most == 0:
-        return None
-    leaders = [t for t, count in wins.items() if count == most]
-    text = (
-        f"Overall, {join_words(leaders)} came first most often, "
-        f"in {most} of the {len(RATIOS)} ratios"
-    )
-    if len(leaders) > 1:
-        return text + " each, so there is no single leader."
-    return text + ", but that alone does not make it the best investment."
-
-
-def summarize_peers(peers):
-    """Write the summary that compares the companies."""
-    return finish_summary({
-        "revenue growth": compare_growth(peers),
-        "profitability": compare_net_margin(peers),
-        "returns": compare_returns(peers),
-        "debt": compare_debt(peers),
-        "liquidity": compare_liquidity(peers),
-        "the overall ranking": compare_overall(peers),
-    })
-
-
+import streamlit as st             # builds the web page
+
+# These lines load functions from our own files.
+from calculations import (
+    RATIOS, as_percent, calculate_ratios, calculate_sensitivity, compare_ratio, find_years,
+    get_cash_flow_history, get_debt, get_figures, get_value, get_yearly_figures,
+    make_ratio_table, millions, run_dcf,
+)
+from excel_export import export_company, export_dcf, export_peers, make_file_name
+from summaries import summarize_company, summarize_peers
+from yahoo import load_company, load_exchange_rate, load_prices
+
+
+# ---------- 2. SECTION 1: ONE COMPANY ----------
 def show_summary(sentences):
     """Show a summary on the page, with a note about how it was made."""
     st.subheader("Analyst Summary")
@@ -592,16 +45,25 @@ def show_summary(sentences):
     )
 
 
-# ---------- 6. SECTION 1: ONE COMPANY ----------
-def show_price_chart(prices, currency):
+def show_download(content, file_name, key):
+    """Show the button that downloads an Excel file."""
+    st.download_button(
+        "Download as Excel",
+        data=content,
+        file_name=file_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=key,
+        on_click="ignore",  # don't run the whole page again after a click
+    )
+
+
+def show_price_chart(ticker, currency):
     """Draw the 5-year price chart."""
     st.subheader("Share price, last 5 years")
-
-    # Remove days without a closing price.
-    if "Close" in prices.columns:
-        prices = prices.dropna(subset=["Close"])
-    if prices.empty:
-        st.info("There is no price history for this ticker.")
+    try:
+        prices = load_prices(ticker)
+    except Exception:
+        st.info("There is no price history right now. Please try again in a few minutes.")
         return
 
     chart = px.line(x=prices.index, y=prices["Close"])
@@ -622,18 +84,15 @@ def show_ratios(data):
     """Show the table of ratios and the numbers behind it."""
     st.subheader("Financial ratios")
 
+    if data["statement_problem"]:
+        st.info(data["statement_problem"])
+        return
     latest, previous = find_years(data["income"])
     if latest is None:
-        st.info(
-            "There are no annual statements for this ticker, so the ratios "
-            "can't be calculated. This is normal for funds (ETFs), indexes "
-            "and currencies."
-        )
+        st.info("The annual statements have no net income, so the ratios can't be calculated.")
         return
 
-    figures, revenue_source = get_figures(
-        data["income"], data["balance"], latest, previous
-    )
+    figures, sources = get_figures(data["income"], data["balance"], latest, previous)
     values = calculate_ratios(figures)
     ratios = make_ratio_table(values)
 
@@ -654,65 +113,59 @@ def show_ratios(data):
             {
                 # Divide by 1,000,000 to make the numbers easier to read.
                 f"Millions {data['statement_currency']}": [
-                    "Missing" if value is None else f"{value / 1_000_000:,.0f}"
-                    for value in figures.values()
+                    millions(value) for value in figures.values()
                 ]
             },
             index=list(figures.keys()),
         )
         st.table(table)
         st.caption(
-            f"Revenue source in Yahoo Finance: {revenue_source}. "
+            f"Rows used in Yahoo Finance: {sources} "
             "Equity and assets are the amounts at the end of the year."
         )
 
     show_summary(summarize_company(values, figures, data["statement_currency"]))
 
+    yearly = get_yearly_figures(data["income"], data["balance"])
+    show_download(
+        export_company(data, values, yearly, latest),
+        make_file_name([data["ticker"]], "analysis"),
+        key="download_company",
+    )
+
 
 def show_single_company():
     """Section 1: the text box and everything about one company."""
+    st.write("See the share price, seven key ratios and a short summary for one company.")
     # The text box. strip() removes spaces and upper() makes capital letters.
     ticker = st.text_input(
         "Stock ticker", placeholder="For example AAPL or SAP.DE"
     ).strip().upper()
 
     # If the box is empty, show a hint. "return" ends only this section,
-    # so the Peer Comparison below is still shown.
+    # so the other sections are still shown.
     if not ticker:
         st.info("Type a ticker above and press Enter.")
         return
 
-    # "try" means: if something goes wrong, run the "except" part, don't crash.
-    try:
-        data = load_data(ticker)
-    except Exception:
-        st.error(
-            "Sorry, the data could not be downloaded. Check the ticker and your "
-            "internet connection, then try again in a few minutes."
-        )
-        return
-
-    # If there is no name and no price history, the ticker probably doesn't exist.
-    if data["name"] is None and data["prices"].empty:
-        st.warning(
-            f"No data found for '{ticker}'. Check the spelling. Companies outside "
-            "the US often need an ending, such as SAP.DE for Germany."
-        )
+    data, problem = load_company(ticker)
+    if problem:
+        st.warning(problem)
         return
 
     # Show the company name and the current price.
-    st.header(data["name"] or ticker)
+    st.header(data["name"])
     if data["price"] is None:
         st.info("The current share price is not available.")
     else:
         st.metric("Current share price", f"{data['price']:,.2f} {data['currency']}")
         st.caption("Prices can be delayed, and this app updates them once an hour.")
 
-    show_price_chart(data["prices"], data["currency"])
+    show_price_chart(ticker, data["currency"])
     show_ratios(data)
 
 
-# ---------- 7. SECTION 2: PEER COMPARISON ----------
+# ---------- 3. SECTION 2: PEER COMPARISON ----------
 MIN_PEERS = 3
 MAX_PEERS = 6
 
@@ -733,44 +186,30 @@ def get_peer(ticker):
     Returns two things: the company and an error message.
     One of them is always None.
     """
+    data, problem = load_company(ticker)
+    problem = problem or data["statement_problem"]
+    if problem:
+        return None, problem
+
+    # If one company has strange data, the others must still be shown.
     try:
-        data = load_data(ticker)
+        # These are the same functions that section 1 uses.
+        latest, previous = find_years(data["income"])
+        if latest is None:
+            return None, f"The statements of {ticker} have no net income, so it can't be compared."
+        figures, _ = get_figures(data["income"], data["balance"], latest, previous)
+        ratios = calculate_ratios(figures)
     except Exception:
-        return None, "the data could not be downloaded. Check the ticker or try again later."
-
-    if data["name"] is None and data["prices"].empty:
-        return None, "no data found. Check the spelling."
-
-    # These are the same functions that section 1 uses.
-    latest, previous = find_years(data["income"])
-    if latest is None:
-        return None, "there are no annual statements, so it can't be compared."
-    figures, _ = get_figures(data["income"], data["balance"], latest, previous)
+        logging.exception("Could not calculate the ratios of %s", ticker)
+        return None, f"The data for {ticker} could not be read, so it can't be compared."
 
     return {
-        "name": data["name"] or ticker,
+        "name": data["name"],
         "year_end": latest,
         "currency": data["statement_currency"],
         "figures": figures,
-        "ratios": calculate_ratios(figures),
+        "ratios": ratios,
     }, None
-
-
-def find_best_and_worst(values, lower_better):
-    """Find the best and worst company for one ratio.
-
-    values looks like {"AAPL": 0.25, "MSFT": 0.36, "JPM": None}.
-    Returns two lists of tickers, because companies can share a place.
-    """
-    known = {t: v for t, v in values.items() if v is not None}
-    # With fewer than two different numbers there is no best or worst.
-    if len(set(known.values())) < 2:
-        return [], []
-
-    highest = [t for t, v in known.items() if v == max(known.values())]
-    lowest = [t for t, v in known.items() if v == min(known.values())]
-    # For debt-to-equity the lowest number is the best one.
-    return (lowest, highest) if lower_better else (highest, lowest)
 
 
 def color_cell(text):
@@ -787,32 +226,34 @@ def show_peer_table(peers):
     table = pd.DataFrame(index=list(RATIOS), columns=list(peers), dtype=object)
 
     for name, ratio in RATIOS.items():
-        values = {t: peer["ratios"][name] for t, peer in peers.items()}
-        best, worst = find_best_and_worst(values, ratio["lower_better"])
-        for ticker, value in values.items():
-            # The arrows make best and worst clear without seeing the colors.
-            mark = " ▲" if ticker in best else " ▼" if ticker in worst else ""
+        result = compare_ratio(name, peers)
+        for ticker in peers:
+            value = result["values"].get(ticker)
             text = "n/a" if value is None else ratio["format"](value)
-            table.loc[name, ticker] = text + mark
+            # The arrows make best and worst clear without seeing the colors.
+            if ticker in result["best"]:
+                text += " ▲"
+            elif ticker in result["worst"]:
+                text += " ▼"
+            table.loc[name, ticker] = text
 
     st.table(table.style.map(color_cell))
     st.caption(
         "▲ green = best, ▼ red = worst. For debt-to-equity a lower number is "
         "better. For all other ratios we count a higher number as better. "
-        "n/a = not available, because a number is missing or equity is negative."
+        "n/a = not available, because a number is missing or equity is not positive."
     )
 
 
 def show_peer_chart(name, peers):
     """Draw one bar chart that compares all companies on one ratio."""
     ratio = RATIOS[name]
-    values = {t: peer["ratios"][name] for t, peer in peers.items()}
-    best, worst = find_best_and_worst(values, ratio["lower_better"])
+    result = compare_ratio(name, peers)
+    known, best, worst = result["values"], result["best"], result["worst"]
 
     st.markdown(f"**{name}**")
     st.caption(ratio["formula"] + (" (lower is better)" if ratio["lower_better"] else ""))
 
-    known = {t: v for t, v in values.items() if v is not None}
     if not known:
         st.info("Not available for any of these companies.")
         return
@@ -860,14 +301,14 @@ def show_peer_chart(name, peers):
     chart.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0), bargap=0.35)
     st.plotly_chart(chart, key=f"peer_{name}", config={"displayModeBar": False})
 
-    missing = [t for t in values if t not in known]
+    missing = [t for t in peers if t not in known]
     if missing:
         st.caption("Not available: " + ", ".join(missing))
 
 
 def show_peer_comparison():
     """Section 2: the text box, the table and the charts for all companies."""
-    st.header("Peer Comparison")
+    st.write("Compare the same seven ratios for several companies, side by side.")
     text = st.text_input(
         f"{MIN_PEERS} to {MAX_PEERS} tickers, separated by commas",
         placeholder="For example AAPL, MSFT, SAP.DE",
@@ -889,7 +330,7 @@ def show_peer_comparison():
     for ticker in tickers:
         peer, problem = get_peer(ticker)
         if problem:
-            st.warning(f"{ticker}: {problem}")
+            st.warning(problem)
         else:
             peers[ticker] = peer
 
@@ -925,8 +366,9 @@ def show_peer_comparison():
     show_peer_table(peers)
 
     # Comparing only makes sense with at least two companies.
+    sentences = summarize_peers(peers) if len(peers) > 1 else []
     if len(peers) > 1:
-        show_summary(summarize_peers(peers))
+        show_summary(sentences)
 
     # Put the charts in two columns: left, right, left, right...
     st.subheader("Charts")
@@ -936,77 +378,22 @@ def show_peer_comparison():
             with column:
                 show_peer_chart(name, peers)
 
+    show_download(
+        export_peers(peers, sentences), make_file_name(peers, "peers"), key="download_peers"
+    )
 
-# ---------- 8. SECTION 3: DCF VALUATION ----------
+
+# ---------- 4. SECTION 3: DCF VALUATION ----------
 # DCF = discounted cash flow. The idea: a company is worth all the cash it will
 # earn in the future. Cash in the future is worth less than cash today, so we
 # make future amounts smaller ("discount" them).
 
-
-def get_cash_flow_history(cash_flow):
-    """Build a table with the free cash flow of the last 4 years."""
-    if "Operating Cash Flow" not in cash_flow.index:
-        return pd.DataFrame()
-    dates = sorted(cash_flow.loc["Operating Cash Flow"].dropna().index)[-4:]
-
-    rows = []
-    for date in dates:
-        operating = get_value(cash_flow, "Operating Cash Flow", date)
-        spending = get_value(cash_flow, "Capital Expenditure", date)
-        # Yahoo shows spending as a negative number. abs() removes the minus,
-        # so that we can subtract it, as in the formula.
-        spending = None if spending is None else abs(spending)
-        rows.append({
-            "date": date,
-            "operating": operating,
-            "spending": spending,
-            "fcf": None if spending is None else operating - spending,
-        })
-    return pd.DataFrame(rows, dtype=object)
-
-
-def calculate_dcf(fcf, years, growth, wacc, terminal_growth, debt, cash, shares):
-    """Do the whole DCF calculation and return every step.
-
-    growth, wacc and terminal_growth are numbers like 0.09 (= 9%).
-    The result is in the currency of the statements.
-    """
-    # The Gordon growth formula only works if WACC is higher than growth.
-    if terminal_growth >= wacc:
-        return None
-
-    forecast = []
-    for year in range(1, years + 1):
-        cash_flow = fcf * (1 + growth) ** year
-        factor = 1 / (1 + wacc) ** year
-        forecast.append({
-            "year": year,
-            "fcf": cash_flow,
-            "factor": factor,
-            "present_value": cash_flow * factor,
-        })
-
-    last = forecast[-1]
-    sum_present_values = sum(row["present_value"] for row in forecast)
-    terminal_value = last["fcf"] * (1 + terminal_growth) / (wacc - terminal_growth)
-    terminal_present_value = terminal_value * last["factor"]
-    enterprise_value = sum_present_values + terminal_present_value
-    equity_value = enterprise_value - debt + cash
-
-    return {
-        "forecast": forecast,
-        "sum_present_values": sum_present_values,
-        "terminal_value": terminal_value,
-        "terminal_present_value": terminal_present_value,
-        "enterprise_value": enterprise_value,
-        "equity_value": equity_value,
-        "value_per_share": equity_value / shares,
-    }
-
-
-def millions(value):
-    """Turn 1234567890 into the text '1,235'."""
-    return "Missing" if value is None else f"{value / 1_000_000:,.0f}"
+# Companies in these industries often own a bank that lends money to customers.
+LENDING_INDUSTRIES = ["Auto Manufacturers", "Farm & Heavy Construction Machinery"]
+# Warn if the latest year is more than 30% away from the average.
+UNUSUAL_YEAR = 0.30
+# Warn if the latest annual statement is older than this (in years).
+OLD_STATEMENT = 1.3
 
 
 def show_cash_flow_history(history, currency):
@@ -1016,18 +403,39 @@ def show_cash_flow_history(history, currency):
         "Free cash flow (FCF) is the cash left after the company has paid for its "
         "daily business and its investments, such as buildings and machines."
     )
-    st.markdown("**Formula:** Free cash flow = Operating cash flow − Capital expenditure")
+    st.markdown(
+        "**Formulas:**\n"
+        "- Free cash flow = Operating cash flow − Capital expenditure\n"
+        "- Interest after tax = (Interest paid − Interest received) × (1 − tax rate)\n"
+        "- Adjusted FCF = Free cash flow + Interest after tax"
+    )
+    st.write(
+        "Why the adjustment? Later we subtract all debt and add all cash. If interest "
+        "also stayed in the cash flow, debt and cash would be counted twice."
+    )
     st.table(
         pd.DataFrame(
             {
                 "Operating cash flow": [millions(v) for v in history["operating"]],
                 "Capital expenditure": [millions(v) for v in history["spending"]],
                 "Free cash flow": [millions(v) for v in history["fcf"]],
+                "Interest after tax": [millions(v) for v in history["interest"]],
+                "Adjusted FCF": [millions(v) for v in history["adjusted"]],
             },
             index=[f"{date:%d %b %Y}" for date in history["date"]],
         )
     )
     st.caption(f"In millions of {currency}, for the financial year ending on each date.")
+    if any(value is None for value in history["interest"]):
+        st.caption(
+            "Interest is missing in Yahoo Finance for at least one year. Those years "
+            "could not be adjusted, so the result may be a little too low or too high."
+        )
+    elif not any(history["interest"]):
+        st.caption(
+            "Interest is 0 here because it is already outside operating cash flow, or "
+            "because this is a financial company, where interest is the normal business."
+        )
     if len(history) < 4:
         st.info(f"Yahoo Finance only has {len(history)} year(s) of data for this company.")
 
@@ -1041,13 +449,33 @@ def show_cash_flow_history(history, currency):
         )
 
 
-def choose_assumptions():
-    """Step 2: the four sliders."""
+def choose_assumptions(history):
+    """Step 2: the starting cash flow and the four sliders."""
     st.subheader("Step 2: Your assumptions")
     st.write(
         "Nobody knows the future, so you decide. The starting values are only "
         "examples and are not chosen for this company."
     )
+
+    # One unusual year can change everything, so the user can take the average.
+    amounts = list(history["adjusted"])
+    start, start_label = amounts[-1], "Latest year"
+    if len(amounts) > 1 and None not in amounts:
+        average = sum(amounts) / len(amounts)
+        choice = st.radio(
+            "Starting cash flow (adjusted FCF)",
+            ["Latest year", f"Average of the last {len(amounts)} years"],
+            horizontal=True,
+            help="The forecast grows from this number.",
+        )
+        if average > 0 and abs(start / average - 1) > UNUSUAL_YEAR:
+            st.warning(
+                f"The latest year ({millions(start)}) is very different from the average "
+                f"({millions(average)}). Try both and compare the results."
+            )
+        if choice != "Latest year":
+            start, start_label = average, choice
+
     left, right = st.columns(2)
     with left:
         years = st.slider(
@@ -1069,29 +497,39 @@ def choose_assumptions():
                  "because no company can outgrow the economy forever.",
         )
     # The sliders give 9.0 for 9%, but we calculate with 0.09.
-    return years, growth / 100, wacc / 100, terminal / 100
+    return {
+        "start": start,
+        "start_label": start_label,
+        "years": years,
+        "growth": growth / 100,
+        "wacc": wacc / 100,
+        "terminal": terminal / 100,
+    }
 
 
-def show_dcf_steps(result, inputs, history_fcf, currency, price_currency, rate):
+def show_dcf_steps(result, inputs, currency, price_currency, rate):
     """Steps 4 to 8: show each formula with the real numbers."""
-    years, growth, wacc, terminal = inputs["years"], inputs["growth"], inputs["wacc"], inputs["terminal"]
+    years, growth = inputs["years"], inputs["growth"]
+    wacc, terminal = inputs["wacc"], inputs["terminal"]
     last = result["forecast"][-1]
 
     st.subheader("Step 4: Forecast and discount the cash flows")
     st.write(
-        "We let the latest free cash flow grow each year. Then we calculate what "
+        "We let the starting cash flow grow each year. Then we calculate what "
         "each amount is worth today. This is called the present value."
     )
     st.markdown(
         "**Formulas:**\n"
-        "- FCF in year n = Latest FCF × (1 + growth)ⁿ\n"
-        "- Discount factor = 1 ÷ (1 + WACC)ⁿ\n"
+        "- FCF in year n = Starting cash flow × (1 + growth)ⁿ\n"
+        "- Years from today = n − Time since the latest statement\n"
+        "- Discount factor = 1 ÷ (1 + WACC) to the power of Years from today\n"
         "- Present value = FCF in year n × Discount factor"
     )
     st.table(
         pd.DataFrame(
             {
                 "Forecast FCF": [millions(row["fcf"]) for row in result["forecast"]],
+                "Years from today": [f"{row['distance']:.2f}" for row in result["forecast"]],
                 "Discount factor": [f"{row['factor']:.4f}" for row in result["forecast"]],
                 "Present value": [millions(row["present_value"]) for row in result["forecast"]],
             },
@@ -1099,9 +537,9 @@ def show_dcf_steps(result, inputs, history_fcf, currency, price_currency, rate):
         )
     )
     st.caption(
-        f"In millions of {currency}. Latest FCF: {millions(history_fcf)}, "
-        f"growth: {as_percent(growth)}, WACC: {as_percent(wacc)}. Year 1 is the "
-        "first year after the latest statement, and we treat that statement as today."
+        f"In millions of {currency}. Starting cash flow: {millions(inputs['start'])}, "
+        f"growth: {as_percent(growth)}, WACC: {as_percent(wacc)}. The latest "
+        f"statement is {inputs['years_passed']:.2f} years old, so each cash flow is that much closer."
     )
     st.write(f"Sum of the present values: **{millions(result['sum_present_values'])}**")
 
@@ -1138,14 +576,15 @@ def show_dcf_steps(result, inputs, history_fcf, currency, price_currency, rate):
     )
 
     st.subheader("Step 7: Value for the shareholders")
-    st.write("Lenders are paid first, so we subtract debt. The company's cash belongs to the shareholders, so we add it.")
-    st.markdown("**Formula:** Equity value = Enterprise value − Total debt + Cash")
+    st.write("Lenders are paid first, so we subtract debt. The company's cash belongs to the shareholders, so we add it. Minority interest is the part of subsidiaries that belongs to other owners, so we subtract it.")
+    st.markdown("**Formula:** Equity value = Enterprise value − Total debt + Cash − Minority interest")
     st.write(
         f"{millions(result['enterprise_value'])} − {millions(inputs['debt'])} + "
-        f"{millions(inputs['cash'])} = **{millions(result['equity_value'])}**"
+        f"{millions(inputs['cash'])} − {millions(inputs['minority'])} = **{millions(result['equity_value'])}**"
     )
     st.caption(
-        f"In millions of {currency}. Cash includes short-term investments if Yahoo reports them."
+        f"In millions of {currency}. Debt comes from: {inputs['debt_source']}. Cash "
+        "includes short-term investments if Yahoo reports them."
     )
 
     st.subheader("Step 8: Value per share")
@@ -1162,7 +601,7 @@ def show_dcf_steps(result, inputs, history_fcf, currency, price_currency, rate):
         )
 
 
-def show_sensitivity(inputs, fcf, rate, price_currency):
+def show_sensitivity(sensitivity, price_currency):
     """Step 9: value per share for other WACC and terminal growth rates."""
     st.subheader("Step 9: What if the assumptions are wrong?")
     st.write(
@@ -1170,27 +609,11 @@ def show_sensitivity(inputs, fcf, rate, price_currency):
         "share for other combinations."
     )
 
-    # The user's own numbers are in the middle. round() removes tiny
-    # calculation errors such as 0.07000000000000001.
-    waccs = [round(inputs["wacc"] + step, 4) for step in (-0.02, -0.01, 0, 0.01, 0.02)]
-    growths = [round(inputs["terminal"] + step, 4) for step in (-0.01, -0.005, 0, 0.005, 0.01)]
-
-    rows = []
-    for wacc in waccs:
-        row = []
-        for terminal in growths:
-            result = calculate_dcf(
-                fcf, inputs["years"], inputs["growth"], wacc, terminal,
-                inputs["debt"], inputs["cash"], inputs["shares"],
-            )
-            if result is None:
-                row.append("n/a")
-            elif result["value_per_share"] <= 0:
-                row.append("below 0")
-            else:
-                row.append(f"{result['value_per_share'] * rate:,.2f}")
-        rows.append(row)
-
+    waccs, growths, values = sensitivity
+    rows = [
+        ["n/a" if v is None else "below 0" if v <= 0 else f"{v:,.2f}" for v in line]
+        for line in values
+    ]
     table = pd.DataFrame(
         rows,
         index=[f"WACC {wacc:.1%}" for wacc in waccs],
@@ -1207,15 +630,105 @@ def show_sensitivity(inputs, fcf, rate, price_currency):
     )
 
 
+def explain_missing_fcf(data):
+    """Say why free cash flow is missing. The reason depends on the industry."""
+    text = (
+        "The latest free cash flow is missing, because Yahoo Finance has no capital "
+        "expenditure for this company. Without it, a DCF is not possible."
+    )
+    if data["sector"] == "Financial Services":
+        text += " This is common for banks, where free cash flow is not a useful number anyway."
+    elif data["sector"] == "Real Estate":
+        text += (
+            " This is common for property companies, because buying buildings is their "
+            "normal business. They are usually valued in other ways."
+        )
+    return text
+
+
+def warn_about_company(data, history):
+    """Show warnings for companies where a simple DCF is often wrong."""
+    if any(value is not None and value <= 0 for value in history["fcf"]):
+        st.warning(
+            "Free cash flow was negative in at least one earlier year, so be careful "
+            "with the result."
+        )
+    if data["sector"] == "Financial Services":
+        st.warning(
+            "This is a financial company. For banks and insurers, free cash flow and "
+            "debt mean something different, so a DCF like this one is often misleading."
+        )
+    if data["industry"] in LENDING_INDUSTRIES:
+        st.warning(
+            "Many companies in this industry lend money to their customers, for example "
+            "with car loans. That makes their debt look very high, so the value per "
+            "share is often much too low or even negative."
+        )
+
+
+def get_net_debt_parts(data, date):
+    """Read debt, cash and minority interest. Returns None if debt is unknown."""
+    balance = data["balance"]
+    debt, debt_source = get_debt(balance, date)
+    if debt is None:
+        st.warning(
+            "Yahoo Finance has no debt number for this company. If we simply used 0, the "
+            "value could be much too high. Please check the company's annual report."
+        )
+        # The key has the ticker in it, so the box is empty again for the next company.
+        if not st.checkbox("I checked: this company has no debt", key=f"no_debt_{data['ticker']}"):
+            return None
+        debt, debt_source = 0, "your own check"
+
+    cash = get_value(balance, "Cash Cash Equivalents And Short Term Investments", date)
+    if cash is None:
+        cash = get_value(balance, "Cash And Cash Equivalents", date)
+    if cash is None:
+        st.warning("Cash is missing in Yahoo Finance. We use 0, so the value may be too low.")
+
+    return {
+        "debt": debt,
+        "debt_source": debt_source,
+        "cash": cash or 0,
+        # Most companies have no minority interest, so missing means 0 here.
+        "minority": get_value(balance, "Minority Interest", date) or 0,
+    }
+
+
+def show_dcf_result(value, price, currency):
+    """Step 3: the value per share, compared with the price."""
+    # The result comes before the steps, so you see it change with the sliders.
+    st.subheader("Step 3: The result")
+    if value <= 0:
+        st.warning(
+            "With these assumptions, the debt is bigger than the value of the company, "
+            "so there is no positive value per share. The steps below show why."
+        )
+        return
+
+    columns = st.columns(3)
+    columns[0].metric("Intrinsic value per share", f"{value:,.2f} {currency}")
+    if not price:
+        st.info("The current share price is not available, so we can't compare.")
+        return
+    difference = value / price - 1
+    columns[1].metric("Current share price", f"{price:,.2f} {currency}")
+    columns[2].metric("Upside" if difference >= 0 else "Downside", f"{difference * 100:+.1f}%")
+    st.markdown("**Formula:** Upside or downside = Intrinsic value per share ÷ Current price − 1")
+    st.write(
+        f"With your assumptions, the share is worth {abs(difference) * 100:.1f}% "
+        f"{'more' if difference >= 0 else 'less'} than it costs today. "
+        "Steps 4 to 8 show how we got there."
+    )
+
+
 def show_dcf():
     """Section 3: the text box, the sliders and the whole calculation."""
-    st.header("DCF Valuation")
     st.write(
         "A discounted cash flow (DCF) model estimates what a share is worth, based "
         "on the cash the company may earn in the future."
     )
     st.caption("This is a simplified model for learning, not investment advice.")
-
     ticker = st.text_input(
         "Ticker to value", placeholder="For example MSFT or SAP.DE"
     ).strip().upper()
@@ -1224,38 +737,24 @@ def show_dcf():
         return
 
     # --- Load the data and check that nothing important is missing ---
-    try:
-        data = load_data(ticker)
-        history = get_cash_flow_history(load_cash_flow(ticker))
-    except Exception:
-        st.error(
-            "Sorry, the data could not be downloaded. Check the ticker and your "
-            "internet connection, then try again in a few minutes."
-        )
+    data, problem = load_company(ticker, with_cash_flow=True)
+    problem = problem or data["statement_problem"]
+    if problem:
+        st.warning(problem)
         return
-    if data["name"] is None and data["prices"].empty:
-        st.warning(f"No data found for '{ticker}'. Check the spelling.")
-        return
+    is_financial = data["sector"] == "Financial Services"
+    history = get_cash_flow_history(data["cash_flow"], data["income"], is_financial)
     if history.empty:
-        st.warning(
-            f"There is no cash flow statement for {ticker}, so a DCF is not possible. "
-            "This is normal for funds (ETFs), indexes and currencies."
-        )
+        st.warning(f"There is no operating cash flow for {ticker}, so a DCF is not possible.")
         return
 
-    currency = data["statement_currency"] or data["currency"]
-    price_currency = data["currency"] or currency
-    st.markdown(f"**{data['name'] or ticker}**")
-    show_cash_flow_history(history, currency)
+    currency, price_currency = data["statement_currency"], data["currency"]
+    st.markdown(f"**{data['name']}**")
+    show_cash_flow_history(history, currency or "an unknown currency")
 
-    # The forecast starts from the latest year, so that number must be positive.
     fcf = history["fcf"].iloc[-1]
     if fcf is None:
-        st.warning(
-            "The latest free cash flow is missing, because Yahoo Finance has no capital "
-            "expenditure for this company. Without it, a DCF is not possible. This is "
-            "common for banks, where free cash flow is not a useful number anyway."
-        )
+        st.warning(explain_missing_fcf(data))
         return
     if fcf <= 0:
         st.warning(
@@ -1264,32 +763,38 @@ def show_dcf():
             "negative number only makes it more negative."
         )
         return
-    if any(value is not None and value <= 0 for value in history["fcf"]):
-        st.warning(
-            "Free cash flow was negative in at least one earlier year. The forecast "
-            "starts from the latest year only, so be careful with the result."
-        )
-    if data["sector"] == "Financial Services":
-        st.warning(
-            "This is a financial company. For banks and insurers, free cash flow and "
-            "debt mean something different, so a DCF like this one is often misleading."
-        )
     if not data["shares"]:
         st.warning("The number of shares is missing, so the value per share can't be calculated.")
         return
+    if not currency or not price_currency:
+        # Guessing is dangerous: pounds and pence differ by a factor of 100.
+        st.warning(
+            "Yahoo Finance doesn't say which currency the statements or the share price "
+            "use, so the value can't be compared with the price."
+        )
+        return
+    warn_about_company(data, history)
 
-    # Read debt and cash from the balance sheet of the same year.
     date = history["date"].iloc[-1]
-    debt = get_value(data["balance"], "Total Debt", date)
-    cash = get_value(data["balance"], "Cash Cash Equivalents And Short Term Investments", date)
-    if cash is None:
-        cash = get_value(data["balance"], "Cash And Cash Equivalents", date)
-    for label, value in (("Total debt", debt), ("Cash", cash)):
-        if value is None:
-            st.warning(f"{label} is missing in Yahoo Finance. We use 0, so the result may be wrong.")
+    net_debt_parts = get_net_debt_parts(data, date)
+    if net_debt_parts is None:
+        return
+
+    # max() makes sure that the time is never negative.
+    years_passed = max(0, (pd.Timestamp.now().normalize() - date).days / 365)
+    if years_passed > OLD_STATEMENT:
+        st.warning(
+            f"The latest annual statement is {years_passed:.1f} years old, so the result "
+            "may be out of date."
+        )
 
     # --- The user's assumptions ---
-    years, growth, wacc, terminal = choose_assumptions()
+    inputs = choose_assumptions(history)
+    inputs.update(net_debt_parts, shares=data["shares"], years_passed=years_passed)
+    wacc, terminal = inputs["wacc"], inputs["terminal"]
+    if inputs["start"] <= 0:
+        st.warning("The starting cash flow is not positive, so this simple model can't be used.")
+        return
     if terminal >= wacc:
         st.error(
             f"Terminal growth ({terminal:.2%}) must be lower than WACC ({wacc:.2%}). "
@@ -1319,53 +824,71 @@ def show_dcf():
             )
             return
 
-    inputs = {
-        "years": years, "growth": growth, "wacc": wacc, "terminal": terminal,
-        "debt": debt or 0, "cash": cash or 0, "shares": data["shares"],
-    }
-    result = calculate_dcf(
-        fcf, years, growth, wacc, terminal,
-        inputs["debt"], inputs["cash"], inputs["shares"],
+    # --- Calculate and show everything ---
+    result = run_dcf(inputs, wacc, terminal)
+    show_dcf_result(result["value_per_share"] * rate, data["price"], price_currency)
+    show_dcf_steps(result, inputs, currency, price_currency, rate)
+    sensitivity = calculate_sensitivity(inputs, rate)
+    show_sensitivity(sensitivity, price_currency)
+
+    if result["value_per_share"] <= 0:
+        st.info("There is no Excel download, because there is no positive value per share.")
+        return
+    show_download(
+        export_dcf(data, history, inputs, rate, sensitivity),
+        make_file_name([ticker], "dcf"),
+        key="download_dcf",
     )
 
-    # --- The result comes first, so you see it change when you move a slider ---
-    st.subheader("Step 3: The result")
-    value = result["value_per_share"] * rate
-    price = data["price"]
-    if value <= 0:
-        st.warning(
-            "With these assumptions, the debt is bigger than the value of the company, "
-            "so there is no positive value per share. The steps below show why."
+
+# ---------- 5. THE PAGE ITSELF ----------
+def show_safely(show_section):
+    """Run one section. If it has an unexpected error, the others still work."""
+    try:
+        show_section()
+    except Exception:
+        # The details are written in the terminal, to help the programmer.
+        logging.exception("A section of the page crashed")
+        st.error(
+            "Sorry, something unexpected went wrong in this section, probably because of "
+            "unusual data. Try another ticker. The other tabs still work."
         )
-    else:
-        columns = st.columns(3)
-        columns[0].metric("Intrinsic value per share", f"{value:,.2f} {price_currency}")
-        if price:
-            difference = value / price - 1
-            columns[1].metric("Current share price", f"{price:,.2f} {price_currency}")
-            columns[2].metric(
-                "Upside" if difference >= 0 else "Downside", f"{difference * 100:+.1f}%"
-            )
-            st.markdown("**Formula:** Upside or downside = Intrinsic value per share ÷ Current price − 1")
-            st.write(
-                f"With your assumptions, the share is worth {abs(difference) * 100:.1f}% "
-                f"{'more' if difference >= 0 else 'less'} than it costs today. "
-                "Steps 4 to 8 show how we got there."
-            )
-        else:
-            st.info("The current share price is not available, so we can't compare.")
-
-    show_dcf_steps(result, inputs, fcf, currency, price_currency, rate)
-    show_sensitivity(inputs, fcf, rate, price_currency)
 
 
-# ---------- 9. THE PAGE ITSELF ----------
+def show_introduction():
+    """The top of the page: what the app does and who built it."""
+    st.title("Equity Analysis App")
+    st.write(
+        "This app helps you analyse listed companies. Look at the key ratios of one "
+        "company, compare it with its peers, or estimate what a share is worth. "
+        "Choose a tab and type a stock ticker, such as AAPL or SAP.DE."
+    )
+    st.caption("Built by Nigora Sharifzoda")
+
+
+def show_footer():
+    """The bottom of the page. It is below the tabs, so it is always shown."""
+    st.divider()
+    st.caption(
+        "Data: Yahoo Finance. It can be delayed or contain mistakes. "
+        "This app is for learning and is not investment advice."
+    )
+
+
 # Streamlit runs this file from top to bottom every time the user does something.
-st.set_page_config(page_title="Stock analysis", page_icon="📈")
-st.title("📈 Stock analysis")
+# The colors of the page are in the file .streamlit/config.toml.
+st.set_page_config(page_title="Equity Analysis App", page_icon="📈")
+show_introduction()
 
-show_single_company()
-st.divider()
-show_peer_comparison()
-st.divider()
-show_dcf()
+# Everything inside "with company_tab:" appears in that tab.
+company_tab, peer_tab, dcf_tab = st.tabs(
+    ["Company Analysis", "Peer Comparison", "DCF Valuation"]
+)
+with company_tab:
+    show_safely(show_single_company)
+with peer_tab:
+    show_safely(show_peer_comparison)
+with dcf_tab:
+    show_safely(show_dcf)
+
+show_footer()

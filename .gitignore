@@ -12,3 +12,6 @@ __pycache__/
 
 # Files that macOS creates
 .DS_Store
+
+# Excel files made for testing
+test_exports/
