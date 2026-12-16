@@ -1,26 +1,38 @@
 # Equity Analysis App
 
+A web app that analyses listed companies with financial ratios, a peer comparison and a DCF valuation, built with Python and Streamlit.
+
 ## About this project
 
-I'm a Business Administration student. I built this project to practise financial statement analysis and to learn how to automate it with Python.
+[I will write this myself]
 
-## What the app does
+## Features
 
-A small web app for analysing listed companies. Type a stock ticker, such as `AAPL` or `SAP.DE`, and the app downloads the data from Yahoo Finance. It has three tabs:
+**Company Analysis**
+- Current share price and a 5-year price chart
+- Seven financial ratios, each with its formula
+- The numbers behind each ratio, so every result can be checked
 
-1. **Company Analysis:** share price, 5-year chart, seven financial ratios and a short summary
-2. **Peer Comparison:** the same ratios for 3 to 6 companies side by side
-3. **DCF Valuation:** an estimate of what a share is worth, with every step explained
+**Peer Comparison**
+- The same seven ratios for 3 to 6 companies, side by side
+- The best and worst company highlighted for each ratio
+- A bar chart for each ratio
 
-The results of each tab can be downloaded as an Excel file. The DCF file uses real Excel formulas, so you can change the assumptions in Excel and the valuation updates.
+**Analyst Summary**
+- A short text about one company or a group of peers, written automatically
+- Based on simple rules with fixed thresholds, not on AI
 
-Built with Python, Streamlit, yfinance, pandas, Plotly and openpyxl.
+**DCF Valuation**
+- Sliders for the forecast years, growth rate, WACC and terminal growth
+- A choice of starting free cash flow (FCF): the latest year, or a normalized value (the average of up to 4 years)
+- Every step shown with its formula, from free cash flow to value per share
+- A sensitivity table for different WACC and terminal growth rates
 
-## 1. Company Analysis
+**Excel export**
+- A download button in each tab
+- The DCF file uses live Excel formulas: change WACC or growth in Excel, and the valuation updates
 
-![Apple's share price, 5-year chart, financial ratios and summary](images/apple-example.png)
-
-*Example: Apple (AAPL), December 2026*
+## Ratios and formulas
 
 | Ratio | Formula |
 |---|---|
@@ -32,32 +44,34 @@ Built with Python, Streamlit, yfinance, pandas, Plotly and openpyxl.
 | Debt-to-equity | Total debt ÷ Shareholders' equity |
 | Current ratio | Current assets ÷ Current liabilities |
 
-The **Analyst Summary** is written by simple rules with fixed thresholds (for example, a net margin above 20% is "high"). It does not use AI. The thresholds are explained in `summaries.py`.
+The main DCF formulas:
 
-## 2. Peer Comparison
-
-![Ratios of Apple, Microsoft and SAP side by side](images/peer-comparison.png)
-
-The best and worst company is highlighted for each ratio. For debt-to-equity, a lower number is better. If one ticker fails, the others are still shown.
-
-## 3. DCF Valuation
-
-![DCF valuation of Apple with sliders and result](images/dcf-valuation.png)
-
-You choose the starting cash flow, the number of years, the growth rate, WACC and terminal growth. The app then shows each step:
-
-1. Free cash flow = Operating cash flow − Capital expenditure, adjusted for interest after tax
-2. Forecast the cash flows and discount them to today
-3. Terminal value with the Gordon growth formula
-4. Equity value = Enterprise value − Debt + Cash − Minority interest
-5. Value per share, compared with the current price
-6. Sensitivity table for different WACC and terminal growth rates
-
-The starting values of the sliders are only examples. They are not chosen for a specific company.
+| Step | Formula |
+|---|---|
+| Free cash flow | Operating cash flow − Capital expenditure |
+| Adjusted free cash flow | Free cash flow + Net interest after tax |
+| Terminal value (Gordon growth) | Last forecast FCF × (1 + Terminal growth) ÷ (WACC − Terminal growth) |
+| Equity value | Enterprise value − Debt + Cash − Minority interest |
+| Value per share | Equity value ÷ Shares outstanding |
 
 ## How to run it
 
-You need Python 3.11 or newer, and git. The app was tested with Python 3.15 on macOS.
+### Requirements
+
+Python 3.11 or newer. You can download it from [python.org](https://www.python.org/downloads/).
+
+### The easy way (Mac)
+
+1. On this page, click **Code**, then **Download ZIP**, and open the ZIP file.
+2. Double-click `start.command`.
+
+The first start takes a few minutes, because it installs everything. After that, the app opens in your browser. To stop it, close the Terminal window.
+
+**If macOS blocks the file the first time:** right-click it → **Open** → **Open**. On newer versions of macOS (15 and later), this may not be enough. Then open **System Settings** → **Privacy & Security**, scroll down and click **Open Anyway**.
+
+### With the terminal
+
+**Mac**
 
 ```bash
 git clone https://github.com/nigorasharifzoda/equity-analysis-app.git
@@ -68,32 +82,42 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-On Windows, use `venv\Scripts\activate` instead of `source venv/bin/activate`.
+**Windows (Command Prompt)**
+
+```bat
+git clone https://github.com/nigorasharifzoda/equity-analysis-app.git
+cd equity-analysis-app
+py -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run app.py
+```
 
 The app opens in your browser. Press `Ctrl + C` in the terminal to stop it.
 
-## Files
+## Example tickers to try
 
-| File | What it does |
-|---|---|
-| `app.py` | Builds the page |
-| `yahoo.py` | Downloads the data |
-| `calculations.py` | Calculates the ratios and the DCF |
-| `summaries.py` | Writes the Analyst Summaries |
-| `excel_export.py` | Builds the Excel files |
-| `tests/test_app.py` | Automatic tests with a made-up company |
+- **One company:** `AAPL`, `MSFT`, `PUM.DE`, `SAP.DE`
+- **Peer group:** `PUM.DE, ADS.DE, NKE`
 
-Run the tests with:
+Companies outside the US often need an ending, such as `.DE` for Germany. For the DCF, start with `AAPL`, `MSFT` or `SAP.DE`. `PUM.DE` shows what happens when a company has negative free cash flow: the app explains why there is no result (as of December 2026).
 
-```bash
-python -m unittest tests/test_app.py
-```
+## Limitations and good to know
 
-## Limits
+- **Data:** it comes from Yahoo Finance and can be delayed or incomplete. Missing numbers are shown as "Not available" or "n/a".
+- **Banks:** they don't report gross profit or current assets, so they have no gross margin or current ratio.
+- **Negative equity:** ROE and debt-to-equity are hidden, because the results would be misleading.
+- **DCF:** it needs positive free cash flow and is a simplified model. It is often misleading for banks, insurers and carmakers. The starting values of the sliders are only examples.
+- **Free cash flow:** companies define it differently, so the numbers here can differ from those in a company's own report.
 
-- Ratios use the latest annual statements. Equity and assets are year-end amounts, not averages.
-- "Not available" or "n/a" means that a number is missing, or that equity is not positive, which would make the ratio misleading. Banks, for example, don't report gross profit or current assets.
-- The DCF is a simplified model. It does not work for companies with negative free cash flow, and it is often misleading for banks, insurers and companies that lend money to customers, such as carmakers.
-- The data comes from Yahoo Finance and can contain gaps or mistakes. It is saved for one hour, so prices can be out of date.
+## Screenshots
 
-This project is for learning and is not investment advice.
+[screenshots will be added]
+
+## What I learned
+
+[I will write this myself]
+
+## Disclaimer
+
+This project is for learning purposes and is not investment advice.
