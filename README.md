@@ -4,7 +4,7 @@ A web app that analyses listed companies with financial ratios, a peer compariso
 
 ## About this project
 
-[I will write this myself]
+I'm a Business Administration student, and I want to work in finance in the future. I built this app to practise vibe coding (building software by giving instructions to an AI coding assistant) and to show some of my finance skills, such as financial statement analysis and company valuation. Instead of calculating ratios by hand in Excel, the app downloads real company data and does the work in seconds. You can look at one company, compare it with its competitors, and estimate what its share is worth. Every result shows its formula, so you can see how it was calculated.
 
 ## Features
 
@@ -24,7 +24,7 @@ A web app that analyses listed companies with financial ratios, a peer compariso
 
 **DCF Valuation**
 - Sliders for the forecast years, growth rate, WACC and terminal growth
-- A choice of starting free cash flow (FCF): the latest year, or a normalized value (the average of up to 4 years)
+- A choice of starting free cash flow (FCF): the latest year, or a normalised value (the average of up to 4 years)
 - Every step shown with its formula, from free cash flow to value per share
 - A sensitivity table for different WACC and terminal growth rates
 
@@ -112,11 +112,32 @@ Companies outside the US often need an ending, such as `.DE` for Germany. For th
 
 ## Screenshots
 
-[screenshots will be added]
+### Company Analysis
+
+Share price, seven ratios with their formulas, and an automatic summary for Apple:
+
+![Company Analysis tab for Apple](images/company-analysis.png)
+
+### Peer Comparison
+
+Apple, Microsoft and SAP side by side, with the best and worst company highlighted for each ratio:
+
+![Peer Comparison tab for Apple, Microsoft and SAP](images/peer-comparison.png)
+
+### DCF Valuation
+
+Free cash flow, the assumptions as sliders, and the value per share compared with the current price:
+
+![DCF Valuation tab for Apple](images/dcf-valuation.png)
+
+*Screenshots from December 2026.*
 
 ## What I learned
 
-[I will write this myself]
+- **Real data is messy.** In my studies, financial statements come clean and complete. Here, numbers were often missing, labelled differently from company to company, or reported in another currency than the share price. Before calculating anything, I had to check where each number comes from.
+- **Ratios need context.** A very high ROE can come from a lot of debt or very little equity, not only from a great business. Apple is a good example. A ratio means more when you compare it with peers and look at the numbers behind it.
+- **A DCF is only as good as its assumptions.** Small changes in WACC or growth change the value per share a lot, which the sensitivity table shows clearly. It also does not work for every company, for example banks or companies with negative free cash flow.
+- **How to build software with an AI assistant.** I described what I wanted, tested the results, asked for reviews and fixes, and learned to check every number instead of trusting it. I also learned the basics of Streamlit, Git and GitHub along the way.
 
 ## Disclaimer
 
